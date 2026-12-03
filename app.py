@@ -12,15 +12,10 @@ from urllib.parse import urlparse
 from flask import Flask, g, jsonify, render_template, request
 
 from sophos_api import SophosAPIError, SophosFirewallClient, VALID_STATUSES
+from sophos_rest import SophosRESTClient, make_client
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("remote_fw")
-
-
-def parse_bool(value: str | None, default: bool = True) -> bool:
-    if value is None or value == "":
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def configured_rule_names() -> list[str]:
@@ -55,17 +50,6 @@ def configured_rule_groups() -> dict[str, str]:
         if rule_name and group_name:
             groups[rule_name] = group_name
     return groups
-
-
-def make_client() -> SophosFirewallClient:
-    return SophosFirewallClient(
-        host=os.environ.get("SFOS_HOST", ""),
-        port=os.environ.get("SFOS_PORT", "4444"),
-        username=os.environ.get("SFOS_USERNAME", ""),
-        password=os.environ.get("SFOS_PASSWORD", ""),
-        verify_tls=parse_bool(os.environ.get("SFOS_VERIFY_TLS"), default=True),
-        timeout=int(os.environ.get("SFOS_TIMEOUT", "30")),
-    )
 
 
 def toggle_method() -> str:
@@ -202,7 +186,9 @@ def restore_job_for_rule(rule_name: str) -> dict[str, object] | None:
         return dict(job) if job else None
 
 
-def start_group_restore_job(rule_name: str, group_name: str, group_snapshot_xml: str) -> dict[str, object]:
+def start_group_restore_job(
+    client: SophosFirewallClient, rule_name: str, group_name: str, group_snapshot_xml: str,
+) -> dict[str, object]:
     job = {
         "id": uuid.uuid4().hex,
         "rule_name": rule_name,
@@ -218,16 +204,16 @@ def start_group_restore_job(rule_name: str, group_name: str, group_snapshot_xml:
 
     thread = threading.Thread(
         target=run_group_restore_job,
-        args=(rule_name, group_snapshot_xml),
+        args=(client, rule_name, group_snapshot_xml),
         daemon=True,
     )
     thread.start()
     return dict(job)
 
 
-def run_group_restore_job(rule_name: str, group_snapshot_xml: str) -> None:
+def run_group_restore_job(client: SophosFirewallClient, rule_name: str, group_snapshot_xml: str) -> None:
     try:
-        make_client().restore_rule_group_snapshot(group_snapshot_xml)
+        client.restore_rule_group_snapshot(group_snapshot_xml)
     except Exception as exc:  # Keep this worker alive; surface a generic failure to the UI.
         logger.warning("Could not restore group for rule %r: %s", rule_name, exc)
         with RESTORE_JOBS_LOCK:
@@ -266,9 +252,15 @@ def healthz():
 
 @app.get("/status")
 def status():
-    client = make_client()
     rules = []
     rule_names = configured_rule_names()
+    if not rule_names:
+        return jsonify({"rules": rules, "mutation": current_mutation()})
+    try:
+        client = make_client()
+    except SophosAPIError as exc:
+        logger.warning("Could not connect to Sophos Firewall: %s", exc)
+        return jsonify({"error": str(exc)}), 502
     configured_groups = configured_rule_groups()
     try:
         dynamic_groups = client.get_rule_group_memberships(rule_names)
@@ -302,7 +294,7 @@ def status():
                     "error": "Could not read the rule status.",
                 }
             )
-    return jsonify({"rules": rules, "mutation": current_mutation()})
+    return jsonify({"rules": rules, "mutation": current_mutation(), "backend": client.backend})
 
 
 @app.get("/restore-status")
@@ -325,13 +317,19 @@ def restore_status():
 @app.post("/toggle")
 def toggle():
     payload = request.get_json(silent=True)
-    if payload is None:
+    if not isinstance(payload, dict):
         return jsonify({"error": "Expected JSON body"}), 415
 
     name = str(payload.get("name", "")).strip()
     allowed_names = set(configured_rule_names())
     if name not in allowed_names:
         return jsonify({"error": "Unknown or unconfigured firewall rule"}), 400
+
+    target_status = payload.get("target_status")
+    if target_status is not None:
+        target_status = str(target_status)
+        if target_status not in VALID_STATUSES:
+            return jsonify({"error": "target_status must be Enable or Disable"}), 400
 
     if not MUTATION_LOCK.acquire(blocking=False):
         mutation = current_mutation()
@@ -346,31 +344,29 @@ def toggle():
             409,
         )
 
-    target_status = payload.get("target_status")
-    client = make_client()
-    # Optional fallback for repair cases. If absent, the client detects the current group dynamically.
+    # Optional group override for legacy XML repair.
     group_name = configured_rule_groups().get(name)
     try:
         set_mutation_state("updating_rule", rule_name=name, group_name=group_name)
-        if target_status is None:
+        client = make_client()
+        if target_status is None and isinstance(client, SophosFirewallClient):
             current = client.get_rule_status(name)
             target_status = "Disable" if current.enabled else "Enable"
-        else:
-            target_status = str(target_status)
-            if target_status not in VALID_STATUSES:
-                release_mutation_lock()
-                return jsonify({"error": "target_status must be Enable or Disable"}), 400
 
-        if toggle_method() in {"xml", "xml-api", "api"}:
+        group_restore = {"status": "none"}
+        if isinstance(client, SophosRESTClient):
+            result = client.set_rule_status(name, target_status)
+            release_mutation_lock()
+        elif toggle_method() in {"xml", "xml-api", "api"}:
             update = client.set_rule_status_deferred_group_restore(
                 name,
                 target_status,
                 group_name=group_name,
             )
             result = update.rule_status
-            group_restore = {"status": "none"}
             if update.group_snapshot_xml:
                 job = start_group_restore_job(
+                    client,
                     name,
                     update.group_name,
                     update.group_snapshot_xml,
@@ -383,7 +379,6 @@ def toggle():
                 release_mutation_lock()
         else:
             result = client.set_rule_status_via_gui(name, target_status)
-            group_restore = {"status": "none"}
             release_mutation_lock()
     except SophosAPIError as exc:
         release_mutation_lock()

@@ -8,7 +8,7 @@ The app is intentionally simple: it shows configured rule names, their current s
 
 This project is unofficial, unsupported, and not affiliated with Sophos.
 
-It uses Sophos Firewall behavior that may change without notice. The default toggle path uses the same internal web-console endpoint that the SFOS GUI uses for enabling and disabling rules, because the public XML API rewrites the firewall rule object and can cause grouped rules to lose their group membership/order.
+The legacy backend defaults to the internal web-console endpoint that the SFOS GUI uses for enabling and disabling rules. The XML toggle rewrites the firewall rule object and can cause grouped rules to lose their group membership/order.
 
 Use this at your own risk. Test carefully after every SFOS upgrade.
 
@@ -18,7 +18,7 @@ This is probably not appropriate for production unless you fully understand and 
 - the app stores SFOS credentials in an `.env` file
 - the app has no built-in authentication
 - anyone who can access the app can toggle the configured firewall rules
-- the web-console endpoint used by the default method is not a supported public API contract
+- the legacy GUI toggle uses an internal web-console endpoint that can change between SFOS releases
 
 If you use it, keep it on a trusted internal network, put real authentication in front of it, and restrict access at the network level.
 
@@ -27,7 +27,7 @@ If you use it, keep it on a trusted internal network, put real authentication in
 - Toggle one or more configured SFOS firewall rules.
 - Reads current status from SFOS before rendering.
 - Sorts rules alphabetically by rule name.
-- Shows rule group, source zones, and source networks/devices.
+- Shows source zones, source networks/devices, and available rule group labels.
 - Docker-based deployment.
 - Optional XML API fallback for repair/testing cases.
 
@@ -38,6 +38,16 @@ If you use it, keep it on a trusted internal network, put real authentication in
 - A Sophos Firewall account/API user with permission to read and update firewall rules
 
 ## Sophos Account Setup
+
+### SFOS 23.0 REST API
+
+In **Administration > API access**, enable API access, allow the IP host used by
+the app, and generate an API key from an administrator account with permission to
+read and update firewall rules. Set `SFOS_API_KEY` in `.env` along with
+`SFOS_HOST`, `SFOS_PORT`, and `RULE_NAMES`. The app uses that key as a bearer token
+when it selects REST. See [Sophos REST API access and API keys](https://docs.sophos.com/nsg/sophos-firewall/23.0/Help/en-us/webhelp/onlinehelp/index.html?contextId=rest-api-access-keys).
+
+### Legacy XML and web console
 
 You need to create/use an account on the Sophos Firewall for this app.
 
@@ -107,7 +117,7 @@ mkdir remote-fw && cd remote-fw
 wget -O docker-compose.yml https://github.com/ssavant2/remote-fw/releases/latest/download/docker-compose.yml
 wget -O .env https://github.com/ssavant2/remote-fw/releases/latest/download/example.env
 
-# Edit .env - set SFOS_HOST, SFOS_USERNAME, SFOS_PASSWORD and RULE_NAMES.
+# Edit .env - set SFOS_HOST, RULE_NAMES and credentials for your SFOS backend.
 chmod 600 .env
 docker compose up -d
 ```
@@ -213,7 +223,22 @@ The rule names must match the names in SFOS.
 
 ## Toggle Method
 
-By default, the app uses:
+`SFOS_API_MODE=auto` uses a read-only request to detect the REST rules endpoint.
+When the endpoint responds with a rule list, the app uses REST. When it responds
+with HTTP 404 or redirects to the same host's web console, the app selects the
+legacy backend. An authentication, permission or connection error stops the
+operation. Set `SFOS_API_MODE=rest` to require REST on the SFOS 23 lab node or
+`SFOS_API_MODE=legacy` to select XML/GUI explicitly. The app selects the backend
+again on the next status or toggle request. The legacy backend was used on
+SFOS 22.x. Compatibility with SFOS 20.x and 21.x has yet to be verified.
+
+The REST backend reads IPv4 and IPv6 rules and changes the `enabled` field with
+a documented `PATCH`. It then reads the rule back to verify the change. Sophos
+lists firewall rule groups as unsupported in the SFOS 23 REST API. You can set
+`RULE_GROUPS` to display group labels in the app. Verify that a grouped rule
+keeps its group and position when toggled on the lab node.
+
+The default in legacy mode is:
 
 ```env
 SFOS_TOGGLE_METHOD=gui
@@ -274,13 +299,17 @@ For real use, consider:
 
 ## Development Helper
 
-The probe tool can read/toggle configured rules from the command line:
+The probe tool reads the same `.env` settings as the web app and prints the
+selected backend. To confirm that the SFOS 23 lab node selects REST and can read
+a configured rule, run:
 
 ```bash
-python3 tools/sfos_probe.py status
+python3 tools/sfos_probe.py status --rule "Lab rule"
 ```
 
-It reads the same `.env` settings as the web app.
+`toggle-test --rule "Lab rule"` changes the rule and attempts to restore its
+original enabled state. In legacy mode this command exercises the XML API.
+`repair-group` also uses the XML API and requires the legacy backend.
 
 ## License
 

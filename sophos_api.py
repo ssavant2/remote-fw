@@ -63,6 +63,8 @@ class DeferredRuleUpdate:
 
 
 class SophosFirewallClient:
+    backend = "legacy"
+
     def __init__(
         self,
         host: str,

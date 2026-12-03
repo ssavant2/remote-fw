@@ -9,7 +9,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from sophos_api import SophosAPIError, SophosFirewallClient  # noqa: E402
+from sophos_api import SophosAPIError  # noqa: E402
+from sophos_rest import SophosRESTClient, make_client  # noqa: E402
 
 
 def load_env(path: Path) -> None:
@@ -21,12 +22,6 @@ def load_env(path: Path) -> None:
             continue
         key, value = raw.split("=", 1)
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
-
-
-def parse_bool(value: str | None, default: bool = True) -> bool:
-    if value is None or value == "":
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def rule_names() -> list[str]:
@@ -50,19 +45,9 @@ def rule_groups() -> dict[str, str]:
     return groups
 
 
-def client() -> SophosFirewallClient:
-    return SophosFirewallClient(
-        host=os.environ.get("SFOS_HOST", ""),
-        port=os.environ.get("SFOS_PORT", "4444"),
-        username=os.environ.get("SFOS_USERNAME", ""),
-        password=os.environ.get("SFOS_PASSWORD", ""),
-        verify_tls=parse_bool(os.environ.get("SFOS_VERIFY_TLS"), default=True),
-        timeout=int(os.environ.get("SFOS_TIMEOUT", "30")),
-    )
-
-
 def show_status(selected_rule: str | None) -> int:
-    fw = client()
+    fw = make_client()
+    print(f"backend={fw.backend}")
     names = [selected_rule] if selected_rule else rule_names()
     dynamic_groups = fw.get_rule_group_memberships(names)
     fallback_groups = rule_groups()
@@ -80,25 +65,29 @@ def show_status(selected_rule: str | None) -> int:
 
 
 def toggle_test(selected_rule: str) -> int:
-    fw = client()
+    fw = make_client()
+    print(f"backend={fw.backend}")
     group_name = rule_groups().get(selected_rule)
+    update_options = {} if isinstance(fw, SophosRESTClient) else {"group_name": group_name}
     original = fw.get_rule_status(selected_rule)
     target = "Disable" if original.enabled else "Enable"
     print(f"original_status={original.status}")
     print(f"test_status={target}")
     try:
-        changed = fw.set_rule_status(selected_rule, target, group_name=group_name)
+        changed = fw.set_rule_status(selected_rule, target, **update_options)
         print(f"after_test_status={changed.status}")
     finally:
-        restored = fw.set_rule_status(selected_rule, original.status, group_name=group_name)
+        restored = fw.set_rule_status(selected_rule, original.status, **update_options)
         print(f"restored_status={restored.status}")
-    if group_name:
+    if group_name and not isinstance(fw, SophosRESTClient):
         print(f"group_preserved={fw.rule_is_in_group(selected_rule, group_name)}")
     return 0
 
 
 def repair_group(selected_rule: str, group_name: str) -> int:
-    fw = client()
+    fw = make_client()
+    if isinstance(fw, SophosRESTClient):
+        raise SophosAPIError("Rule group repair requires the XML API and SFOS_API_MODE=legacy.")
     changed = fw.ensure_rule_in_group(selected_rule, group_name)
     print(f"rule={selected_rule}")
     print(f"group={group_name}")
@@ -109,7 +98,7 @@ def repair_group(selected_rule: str, group_name: str) -> int:
 
 def main() -> int:
     load_env(ROOT / ".env")
-    parser = argparse.ArgumentParser(description="Test Sophos Firewall XML API access.")
+    parser = argparse.ArgumentParser(description="Test Sophos Firewall API access.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     status_parser = subparsers.add_parser("status", help="Read configured rule statuses.")

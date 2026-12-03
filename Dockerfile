@@ -43,7 +43,7 @@ RUN rm -rf \
         --shell /usr/sbin/nologin \
         appuser
 
-COPY --chown=appuser:appuser app.py sophos_api.py ./
+COPY --chown=appuser:appuser app.py sophos_api.py sophos_rest.py ./
 COPY --chown=appuser:appuser templates ./templates
 
 USER appuser
